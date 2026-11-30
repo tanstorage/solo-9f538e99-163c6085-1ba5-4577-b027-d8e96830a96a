@@ -1,10 +1,19 @@
 """QUIC endpoints for the migration drill (aioquic based).
 
-Both endpoints speak a tiny application protocol on a single client-initiated
+Both endpoints speak a tiny application protocol on one client-initiated
 bidirectional stream ("上传流"):
 
     client -> server:  "<json header>\n" + raw file body, then FIN
     server -> client:  "<json receipt>" then FIN            (the 回执)
+
+A second, short client-initiated stream carries the client's confirmation
+after it has *received and verified* the receipt within the upload deadline:
+
+    client -> server:  "<json receipt_ack>\n", then FIN
+
+The server publishes the product for this drill only after that confirmation
+arrives in time.  A receipt sent late (or an acknowledgement that arrives
+after the deadline) never publishes anything.
 
 Connection migration across the two UDP relay paths uses aioquic's native
 RFC 9000 machinery:
@@ -26,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 
 from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.quic.connection import QuicNetworkPath
@@ -88,7 +98,13 @@ class DrillServerProtocol(QuicConnectionProtocol):
             return
         if isinstance(event, StreamDataReceived):
             st = self._streams.setdefault(
-                event.stream_id, {"buf": bytearray(), "header": None, "receipt_sent": False}
+                event.stream_id,
+                {
+                    "buf": bytearray(),
+                    "kind": None,
+                    "header": None,
+                    "receipt_sent": False,
+                },
             )
             st["buf"] += event.data
             self._pump(event.stream_id, st, event.end_stream, session)
@@ -104,6 +120,12 @@ class DrillServerProtocol(QuicConnectionProtocol):
             header = json.loads(bytes(buf[:idx]).decode("utf-8"))
             del buf[: idx + 1]
             st["header"] = header
+            st["kind"] = header.get("type", "put")
+            if st["kind"] == "receipt_ack":
+                # confirmation that the client received + verified the receipt
+                self._handle_receipt_ack(header, session)
+                buf.clear()
+                return
             session.log(
                 f"upload started on stream {stream_id}: "
                 f"{header['name']} ({header['size']} bytes)"
@@ -113,17 +135,49 @@ class DrillServerProtocol(QuicConnectionProtocol):
             buf.clear()
         if session.completed.is_set() and not st["receipt_sent"]:
             st["receipt_sent"] = True
-            active = self._core.path_name_for(
-                norm_addr(self._quic._network_paths[0].addr)
-            )
-            receipt = session.build_receipt(server_active_path=active)
-            self._quic.send_stream_data(stream_id, receipt, end_stream=True)
-            session.log(
-                f"file complete, receipt sent back on stream {stream_id} "
-                f"(server active path: {active})"
-            )
+            delay = session.params.receipt_delay_ms / 1000
+            if delay > 0:
+                task = asyncio.create_task(
+                    self._delayed_receipt(stream_id, session, delay)
+                )
+                session.add_task(task)
+                session.log(
+                    f"file complete on server; receipt will be sent after "
+                    f"{session.params.receipt_delay_ms} ms (demo: late receipt)"
+                )
+            else:
+                self._send_receipt(stream_id, session)
         elif end_stream and not session.completed.is_set():
             session.log("WARNING: client stream ended before the file was complete")
+
+    def _handle_receipt_ack(self, ack: dict, session) -> None:
+        session.on_receipt_confirmation(ack)
+
+    async def _delayed_receipt(self, stream_id: int, session, delay: float) -> None:
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        if self._core.session is session:
+            self._send_receipt(stream_id, session)
+
+    def _send_receipt(self, stream_id: int, session) -> None:
+        if self._core.session is not session:
+            return
+        active = self._core.path_name_for(norm_addr(self._quic._network_paths[0].addr))
+        receipt = session.build_receipt(server_active_path=active)
+        try:
+            self._quic.send_stream_data(stream_id, receipt, end_stream=True)
+            self.transmit()
+        except Exception as exc:  # noqa: BLE001 - connection may be gone
+            session.log(f"receipt could not be sent on stream {stream_id}: {exc!r}")
+            return
+        session.note_receipt_sent()
+        session.log(
+            f"receipt sent back on stream {stream_id} "
+            f"(server active path: {active}, within deadline: "
+            f"{session.receipt_sent_in_time})"
+        )
 
 
 class DrillClientProtocol(QuicConnectionProtocol):
@@ -132,7 +186,10 @@ class DrillClientProtocol(QuicConnectionProtocol):
     def __init__(self, *args, core=None, **kwargs):
         super().__init__(*args, **kwargs)
         self._core = core
+        self.upload_stream_id: int | None = None
         self._receipt = bytearray()
+        self.receipt_stream_id: int | None = None
+        self.receipt_arrived_at: float | None = None
         self.receipt_done: asyncio.Future = self._loop.create_future()
         self.terminated: asyncio.Future = self._loop.create_future()
 
@@ -146,8 +203,14 @@ class DrillClientProtocol(QuicConnectionProtocol):
 
     def quic_event_received(self, event) -> None:
         if isinstance(event, StreamDataReceived):
+            # The receipt must come from the original upload stream; anything
+            # else on the connection is not a receipt and must not be trusted.
+            if event.stream_id != self.upload_stream_id:
+                return
+            self.receipt_stream_id = event.stream_id
             self._receipt += event.data
             if event.end_stream and not self.receipt_done.done():
+                self.receipt_arrived_at = time.monotonic()
                 self.receipt_done.set_result(bytes(self._receipt))
         elif isinstance(event, ConnectionTerminated):
             if not self.receipt_done.done():
@@ -156,6 +219,17 @@ class DrillClientProtocol(QuicConnectionProtocol):
                 )
             if not self.terminated.done():
                 self.terminated.set_result(True)
+
+    # -- application protocol ------------------------------------------------
+
+    def send_confirmation(self, payload: dict) -> int:
+        """Send the receipt confirmation on a short, new client-initiated
+        stream (the upload stream's send side is already closed by FIN)."""
+        stream_id = self._quic.get_next_available_stream_id()
+        body = json.dumps(payload).encode() + b"\n"
+        self._quic.send_stream_data(stream_id, body, end_stream=True)
+        self.transmit()
+        return stream_id
 
     # -- path management (aioquic internals, see module docstring) -----------
 
