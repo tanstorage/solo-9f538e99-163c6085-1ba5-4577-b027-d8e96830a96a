@@ -1,0 +1,25 @@
+services:
+  drill:
+    build: .
+    image: quic-migration-drill
+    container_name: quic-migration-drill
+    ports:
+      - "8000:8000"          # FastAPI / Swagger UI (/docs)
+    environment:
+      DRILL_HOST: 127.0.0.1
+      DRILL_QUIC_PORT: "9100"
+      DRILL_RELAY_A_PORT: "9101"
+      DRILL_RELAY_B_PORT: "9102"
+      DRILL_DATA_DIR: /app/data
+    volumes:
+      - drill-data:/app/data  # 收到的成品文件
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  drill-data:
